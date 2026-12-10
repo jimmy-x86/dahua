@@ -397,26 +397,22 @@ def _describe_client_error(exception) -> str:
 
 
 def rpc2_refusal_is_a_stale_login(refused) -> bool:
-    """Whether this refusal means the login is no good and a new one would help.
-
-    Three places had to decide this and they did not agree.
-    `_direct_coaxial_rpc2` matched the code *or* a message saying the session was
-    out of date, because it had met a device that said so in words. The RPC2 event
-    poll matched only the code, in both of its handlers -- so the same device,
-    refusing the same way, recovered on one path and had the refusal turned into a
-    closed event stream on the other.
-
-    Matching on the message rather than on a second code number is deliberate.
-    287637504 is the only session code that is documented anywhere; the numbers
-    circulating for other session states are not, and inventing one would make a
-    refusal that means something else entirely look like a session problem, which
-    spends a login and hides the real reason. What the device says about a session
-    is evidence. What its code number might have been is not.
-    """
+    """Recognize expiry without treating every session refusal as expired."""
     if getattr(refused, "code", None) == RPC2_SESSION_EXPIRED_CODE:
         return True
     message = getattr(refused, "message", None)
-    return isinstance(message, str) and "session" in message.lower()
+    if not isinstance(message, str):
+        return False
+    return message.strip().casefold().rstrip(".!") in {
+        "invalid session",
+        "invalid session in request data",
+        "session expired",
+        "session invalid",
+        "session has expired",
+        "session is out of date",
+        "component error: session out of date",
+        "component error: session invalid",
+    }
 
 
 def rpc2_refusal_is_a_failed_login(refused) -> bool:
@@ -687,6 +683,7 @@ async def _rpc2_keepalive(holder: "_SharedRpc2Session", interval: float) -> None
     """
     while True:
         await asyncio.sleep(interval)
+        login_task = holder.task
         try:
             await holder.client.request(
                 method="global.keepAlive",
@@ -694,11 +691,17 @@ async def _rpc2_keepalive(holder: "_SharedRpc2Session", interval: float) -> None
             )
         except asyncio.CancelledError:
             raise
-        except Exception:  # pylint: disable=broad-except
-            # Drop the login rather than the holder: the next read logs in
-            # again, and the entries still hold their references.
-            holder.task = None
-            _LOGGER.debug("RPC2 keepalive failed, will log in again on the next read")
+        except Exception as error:  # pylint: disable=broad-except
+            # Losing a response does not prove the device released its login.
+            # Reuse it instead of consuming another camera online-user slot.
+            # A confirmed expiry must only invalidate the login we pinged.
+            if (
+                isinstance(error, Rpc2MethodRefused)
+                and rpc2_refusal_is_a_stale_login(error)
+                and holder.task is login_task
+            ):
+                holder.task = None
+            _LOGGER.debug("RPC2 keepalive failed; next read will check the session")
             return
 
 
@@ -710,9 +713,9 @@ def keepalive_needs_starting(task) -> bool:
     returned, and it returns on any failed keepalive by design, the slot kept a
     completed task forever and no later read ever started another.
 
-    That failure path is meant to be recoverable: it drops the login so the next
-    read logs in again. Without this, the session comes back but the keepalive
-    never does, and every subsequent idle gap longer than the device's timeout
+    That failure path is meant to be recoverable: the next read reuses the login
+    or replaces it after a confirmed expiry. Without this, the session comes back
+    but the keepalive never does, and every subsequent idle gap longer than the device's timeout
     costs a fresh login -- quietly, because nothing is broken enough to log.
     """
     return task is None or task.done()
@@ -740,8 +743,17 @@ async def _release_rpc2(key) -> None:
             await holder.keepalive
         holder.keepalive = None
     try:
-        if holder.task is not None:
-            await holder.client.logout()
+        login_task = holder.task
+        if login_task is not None:
+            # A shielded login can outlive its caller. Wait for the final
+            # session ID before logging out, without hanging unload.
+            if not login_task.done():
+                _, pending = await asyncio.wait({login_task}, timeout=TIMEOUT_SECONDS)
+                if pending:
+                    login_task.cancel()
+            await asyncio.gather(login_task, return_exceptions=True)
+            async with asyncio.timeout(TIMEOUT_SECONDS):
+                await holder.client.logout()
     except Exception:  # pylint: disable=broad-except
         # A device that will not take the logout will time the session out on
         # its own. Losing the socket matters more than losing the courtesy.
@@ -4591,11 +4603,12 @@ class DahuaClient:
 
         if holder.task is None:
             holder.task = asyncio.ensure_future(holder.client.login())
+        login_task = holder.task
         try:
-            response = await asyncio.shield(holder.task)
+            response = await asyncio.shield(login_task)
         except DhipLoginRefused as refused:
             note_rpc2_login_refused(self._device, holder)
-            if holder.task is not None and holder.task.done():
+            if holder.task is login_task:
                 holder.task = None
             # Use the same auth path as CGI so the coordinator can request
             # corrected credentials once the host's refusal budget is spent.
@@ -4618,11 +4631,14 @@ class DahuaClient:
             # references to it, and the next read should try again.
             if (
                 _HOST_RPC2.get(key) is holder
-                and holder.task is not None
-                and holder.task.done()
+                and holder.task is login_task
             ):
                 holder.task = None
             raise
+
+        self._refuse_if_closing()
+        if _HOST_RPC2.get(key) is not holder or holder.task is not login_task:
+            raise ConnectionError("Dahua RPC2 login was replaced while waiting")
 
         note_rpc2_login(self._device, holder)
 
@@ -4725,9 +4741,8 @@ class DahuaClient:
     ) -> dict:
         """A config read over the shared session, in CGI's shape.
 
-        One retry, because the failure this expects is an expired session and
-        the answer to that is to log in again. A second failure means RPC2 is
-        not going to work here, so it says so and the caller falls back.
+        Retry a disconnect or timeout once on the current login. Only an
+        explicit expiry can invalidate the login used by the failed read.
 
         `as_table=True` hands back the device's nested answer instead of the
         flat one. Only the write fallback asks for that, because it needs each
@@ -4736,60 +4751,46 @@ class DahuaClient:
         that the stale-login retry above is not reimplemented beside it.
         """
         for attempt in (1, 2):
+            holder = await self._shared_rpc2()
+            login_task = getattr(holder, "task", None)
             try:
-                holder = await self._shared_rpc2()
-                login_task = getattr(holder, "task", None)
-                try:
-                    params = await holder.client.get_config({"name": name})
-                except Rpc2MethodRefused as exc:
-                    if rpc2_refusal_is_a_stale_login(exc) and attempt == 1:
-                        # The shared login went stale under us -- a reboot of
-                        # the device is enough to do it, and so is the session
-                        # simply ageing out. Drop it so the next pass logs in
-                        # again. Without this the refusal reached _request,
-                        # which read it as "does not serve this table" and
-                        # stopped asking RPC2 for it for the life of the
-                        # process. This cannot go through _rpc2_shared_call:
-                        # allow_missing has to tell an absent table apart from
-                        # an expired session, and only this frame knows which.
+                params = await holder.client.get_config({"name": name})
+            except Rpc2MethodRefused as exc:
+                if rpc2_refusal_is_a_stale_login(exc):
+                    if attempt == 1:
                         await drop_stale_rpc2_login(holder, login_task)
                         continue
-                    # Only a refusal of the table read can establish absence;
-                    # a failed login or expired session must still propagate.
-                    if allow_missing and exc.code in RPC2_TABLE_ABSENT_CODES:
-                        return {}
                     raise
-                table = params.get("table")
-                if as_table:
-                    return table
-
-                flat = flatten_rpc2_config(name, table)
-                if name != "VideoInMode" or not isinstance(table, list):
-                    return flat
-
-                resolved_channels = {
-                    channel
-                    for channel in range(len(table))
-                    if resolve_video_in_mode_table_owner(table, channel) is not None
-                }
-                rejected_channels = set(range(len(table))) - resolved_channels
-
-                return canonicalize_video_in_mode(
-                    flat,
-                    resolved_channels=resolved_channels,
-                    rejected_channels=rejected_channels,
-                )
-            except Rpc2MethodRefused:
-                # The device answered. Logging in again cannot change its mind
-                # about a table it does not serve, and dropping the shared
-                # session to retry costs a login for nothing.
+                if allow_missing and exc.code in RPC2_TABLE_ABSENT_CODES:
+                    return {}
                 raise
-            except Exception:  # pylint: disable=broad-except
-                holder = _HOST_RPC2.get(self._rpc2_key())
-                if holder is not None:
-                    holder.task = None
+            except TRANSIENT_RPC2_FAILURES:
                 if attempt == 2:
                     raise
+                # A dropped response says nothing about whether the login is
+                # still valid. The retry can also use a newer shared login.
+                continue
+
+            table = params.get("table")
+            if as_table:
+                return table
+
+            flat = flatten_rpc2_config(name, table)
+            if name != "VideoInMode" or not isinstance(table, list):
+                return flat
+
+            resolved_channels = {
+                channel
+                for channel in range(len(table))
+                if resolve_video_in_mode_table_owner(table, channel) is not None
+            }
+            rejected_channels = set(range(len(table))) - resolved_channels
+
+            return canonicalize_video_in_mode(
+                flat,
+                resolved_channels=resolved_channels,
+                rejected_channels=rejected_channels,
+            )
         return {}
 
     async def _rpc2_set_config_field(self, name: str, value) -> dict:
@@ -6264,15 +6265,10 @@ class DahuaClient:
                 # and refuses it with code 268632080 (#1039, #577).
                 raise
 
-            except Exception:
-                # No answer at all: a timeout, a dropped connection, a reboot
-                # ending the read mid-flight. This is the case the retry exists
-                # for, and the login we were holding went with it.
-                await drop_stale_rpc2_login(holder, login_task)
-
+            except TRANSIENT_RPC2_FAILURES:
                 if attempt == 2:
                     raise
-
+                # A lost response does not invalidate the current login.
                 continue
 
             info = (response.get("params") or {}).get("info") or {}
@@ -7832,6 +7828,7 @@ class DahuaClient:
         # a run of quiet cycles eases the rate off; one Start restores it.
         idle_since = None if active else time.monotonic()
 
+        renewed_without_answer = False
         while True:
             holder = await self._shared_rpc2()
             login_task = getattr(holder, "task", None)
@@ -7900,6 +7897,7 @@ class DahuaClient:
                     # hundred cycles would still reach the limit and be dropped.
                     refusals.pop(code, None)
                     answered += 1
+                    renewed_without_answer = False
 
                     indexes = set()
                     for raw in (response.get("params") or {}).get("indexes") or []:
@@ -7966,14 +7964,12 @@ class DahuaClient:
                         "RPC2 event poll on %s was refused: %s"
                         % (self._address, refused)
                     ) from refused
-                # Expired login. Drop it so the next cycle logs in again, unless
-                # another caller has already replaced it.
-                _LOGGER.debug(
-                    "RPC2 login on %s expired; logging in again", self._address
-                )
-                if holder.task is login_task:
-                    holder.task = None
-                    holder.client._session_id = None  # pylint: disable=protected-access
+                if renewed_without_answer:
+                    raise EventStreamClosed(
+                        "RPC2 event poll expired again before receiving an answer"
+                    ) from refused
+                renewed_without_answer = True
+                await drop_stale_rpc2_login(holder, login_task)
                 attached_to = None
             except (TimeoutError, aiohttp.ClientError, OSError) as err:
                 # Hand it back to the caller's reconnect/backoff, exactly as the

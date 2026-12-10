@@ -12,7 +12,7 @@ The contracts that matter here are all "one failure must not strand the next ste
   own; leaking the aiohttp session leaks a socket on every reload.
 * **The keepalive is stopped before the logout**, and its cancellation is awaited, so it
   cannot fire one more request against a session that is being closed.
-* **A transport failure on a config read drops the shared login and retries once.** Twice
+* **A transport failure on a config read preserves the shared login and retries once.** Twice
   means RPC2 is not going to work, so it raises and the caller falls back to CGI. A
   refusal from the device is different and is not retried at all, because logging in
   again cannot change its mind about a table it does not serve.
@@ -26,6 +26,7 @@ reporting success.
 
 import asyncio
 
+import aiohttp
 import pytest
 
 from custom_components.dahua import client as client_module
@@ -70,6 +71,9 @@ def _holder(
     holder = object.__new__(client_module._SharedRpc2Session)
     holder.session = session if session is not None else _Session()
     holder.client = _Rpc2Client(logout_raises)
+    if task == "a-login":
+        task = asyncio.get_running_loop().create_future()
+        task.set_result(None)
     holder.task = task
     holder.refs = refs
     holder.keepalive = keepalive
@@ -213,9 +217,8 @@ def _client():
     return client
 
 
-async def test_a_transport_failure_drops_the_login_and_tries_again():
-    """An expired session shows up as a failure on the way out, and the answer is to
-    log in again. Dropping `task` is what makes the next pass do that."""
+async def test_a_transport_failure_preserves_the_login_and_tries_again():
+    """Retry an unanswered read using the same login."""
     holder = _holder(refs=1)
     client = _client()
     attempts = []
@@ -226,7 +229,7 @@ async def test_a_transport_failure_drops_the_login_and_tries_again():
 
     async def get_config(payload):
         if len(attempts) == 1:
-            raise OSError("connection reset")
+            raise aiohttp.ServerDisconnectedError()
         return {"table": {"Enable": "true"}}
 
     holder.client.get_config = get_config
@@ -235,7 +238,7 @@ async def test_a_transport_failure_drops_the_login_and_tries_again():
     await client._rpc2_get_config("MotionDetect")
 
     assert len(attempts) == 2, attempts
-    assert attempts[1] is None, "the stale login was not dropped before the retry"
+    assert attempts[0] is attempts[1] is holder.task
 
 
 async def test_a_second_transport_failure_gives_up():
@@ -250,12 +253,12 @@ async def test_a_second_transport_failure_gives_up():
         return holder
 
     async def get_config(payload):
-        raise OSError("connection reset")
+        raise aiohttp.ServerDisconnectedError()
 
     holder.client.get_config = get_config
     client._shared_rpc2 = _shared_rpc2
 
-    with pytest.raises(OSError):
+    with pytest.raises(aiohttp.ServerDisconnectedError):
         await client._rpc2_get_config("MotionDetect")
 
     assert len(tried) == 2, "it should try exactly twice"

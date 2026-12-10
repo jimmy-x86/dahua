@@ -12,18 +12,27 @@ another. The loop it guards had no tests at all.
 
 Two things in it are easy to get wrong and quiet when wrong:
 
-  * it returns on a failed ping rather than looping, having dropped the login, so the
-    next read logs in again. A loop that kept going would keep pinging a dead session.
+  * it returns on a failed ping rather than looping. Only a confirmed expiry drops
+    the login; a lost reply preserves it for the next read and eventual logout.
   * `asyncio.CancelledError` is re-raised ahead of the broad `except`. If the broad one
     caught it, shutting down would set `holder.task = None` and return normally instead
     of cancelling, so teardown would look like a failed keepalive.
 """
 
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
-from custom_components.dahua.client import _rpc2_keepalive, keepalive_needs_starting
+from custom_components.dahua.client import (
+    _HOST_RPC2,
+    _SharedRpc2Session,
+    _release_rpc2,
+    _rpc2_keepalive,
+    keepalive_needs_starting,
+)
+from custom_components.dahua.rpc2 import Rpc2MethodRefused
 
 
 class _Client:
@@ -32,7 +41,7 @@ class _Client:
     def __init__(self, fail_on=None, failure=None):
         self.calls = []
         self._fail_on = fail_on
-        self._failure = failure or OSError("connection reset")
+        self._failure = failure or Rpc2MethodRefused("Session expired", code=287637504)
 
     async def request(self, method, params=None, **kwargs):
         self.calls.append((method, params))
@@ -100,7 +109,7 @@ async def test_it_waits_before_the_first_ping():
 # --- when a ping fails --------------------------------------------------------
 
 
-async def test_a_failed_ping_drops_the_login():
+async def test_an_expired_session_ping_drops_the_login():
     """Dropped rather than the holder itself: the entries still hold their references,
     and the next read logs in again."""
     holder = _Holder(_Client(fail_on=1))
@@ -194,3 +203,58 @@ async def test_a_cancellation_during_a_ping_is_not_swallowed():
         client.calls
     )
     assert holder.task is not None, "a cancellation mid-ping dropped the login"
+
+
+@pytest.mark.parametrize("failure", [OSError("connection reset"), TimeoutError()])
+async def test_transport_failure_preserves_the_existing_login(failure):
+    """An unanswered ping must not consume another camera login slot."""
+    holder = _Holder(_Client(fail_on=1, failure=failure))
+    original = holder.task
+    await _rpc2_keepalive(holder, 0)
+    assert holder.task is original
+    assert len(holder.client.calls) == 1
+
+
+async def test_unrelated_method_refusal_preserves_the_login():
+    holder = _Holder(
+        _Client(
+            fail_on=1,
+            failure=Rpc2MethodRefused("Method unavailable", code=268632064),
+        )
+    )
+    original = holder.task
+    await _rpc2_keepalive(holder, 0)
+    assert holder.task is original
+
+
+async def test_old_keepalive_cannot_discard_a_replacement_login():
+    holder = _Holder(_Client())
+    replacement = object()
+
+    async def replaced_while_awaiting_reply(**kwargs):
+        holder.task = replacement
+        raise Rpc2MethodRefused("Session expired", code=287637504)
+
+    holder.client.request = replaced_while_awaiting_reply
+    await _rpc2_keepalive(holder, 0)
+    assert holder.task is replacement
+
+
+async def test_unload_logs_out_after_a_transport_failure(monkeypatch):
+    """The retained login must still be released when its last owner unloads."""
+    client = _Client(fail_on=1, failure=OSError("connection reset"))
+    client.logout = AsyncMock(return_value=True)
+    session = SimpleNamespace(closed=False, close=AsyncMock())
+    login = asyncio.get_running_loop().create_future()
+    login.set_result(None)
+    holder = _SharedRpc2Session(session, client, login)
+    holder.refs = 1
+    key = ("camera.example:80", "example-user")
+    monkeypatch.setitem(_HOST_RPC2, key, holder)
+
+    await _rpc2_keepalive(holder, 0)
+    await _release_rpc2(key)
+
+    client.logout.assert_awaited_once_with()
+    session.close.assert_awaited_once_with()
+    assert key not in _HOST_RPC2

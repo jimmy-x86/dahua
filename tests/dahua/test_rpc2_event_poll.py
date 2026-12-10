@@ -604,23 +604,15 @@ async def test_a_session_refusal_is_recognised_by_what_the_device_says(monkeypat
     ), "a session problem stated in words was not recognised, so no new login"
 
 
-async def test_an_expired_login_is_not_counted_against_the_code(monkeypatch):
-    """A code is dropped after enough consecutive refusals, on the grounds that the
-    device does not know it. A session expiry is not evidence of that, so it must not
-    accumulate: on a camera quiet enough to expire the session repeatedly, the code
-    would otherwise be dropped for good."""
-    limit = client_module.RPC2_EVENT_REFUSALS_BEFORE_DROPPING
-    fake = _RefusingFirst([{"VideoMotion": [0]}], _expired, times=limit + 2)
-    client, _ = _client_and_holder(monkeypatch, fake)
+async def test_consecutive_expiries_return_to_the_reconnect_backoff(monkeypatch):
+    fake = _RefusingFirst([{"VideoMotion": [0]}], _expired, times=4)
+    client, holder = _client_and_holder(monkeypatch, fake)
     _received, on_receive = _collect()
 
-    with pytest.raises(_StopPoll):
+    with pytest.raises(EventStreamClosed, match="expired again"):
         await client._stream_events_rpc2(on_receive, ["VideoMotion"], 0)
 
-    assert fake.asked, (
-        "VideoMotion was dropped after %d session expiries, so a quiet camera loses "
-        "the event it was watching for" % (limit + 2)
-    )
+    assert holder.relogins == 1
 
 
 async def test_a_refusal_that_is_not_a_session_problem_closes_the_stream(monkeypatch):

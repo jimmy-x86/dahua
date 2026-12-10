@@ -294,24 +294,15 @@ async def test_a_first_attempt_that_fails_is_retried(monkeypatch):
     assert len(rpc2.calls) == 2
 
 
-async def test_the_login_is_dropped_before_the_retry(monkeypatch):
-    """The whole reason for retrying. A reboot invalidates the RPC2 login, so the
-    second attempt has to get a fresh session rather than the dead one. `task` is what
-    the registry uses to decide whether to log in again, so it has to be None by the
-    time the second attempt asks for the session."""
+async def test_a_timeout_retries_on_the_same_login(monkeypatch):
     client, holder, _, seen = _uptime_client(
         monkeypatch, [TimeoutError(), _answer(500)]
     )
     original = holder.task
 
-    await client.async_get_uptime_last()
-
-    assert len(seen) == 2, "did not fetch the session twice"
-    assert seen[0] is original
-    assert seen[1] is None, (
-        "the second attempt reused the login the first one failed on, which is the "
-        "one thing a reboot guarantees is dead"
-    )
+    assert await client.async_get_uptime_last() == 500
+    assert seen == [original, original]
+    assert holder.task is original
 
 
 async def test_both_attempts_failing_raises(monkeypatch):
